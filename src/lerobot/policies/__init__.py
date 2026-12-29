@@ -16,5 +16,8 @@ from .act.configuration_act import ACTConfig as ACTConfig
 from .diffusion.configuration_diffusion import DiffusionConfig as DiffusionConfig
 from .pi0.configuration_pi0 import PI0Config as PI0Config
 from .smolvla.configuration_smolvla import SmolVLAConfig as SmolVLAConfig
+from .smolvla_cross.configuration_smolvla_cross import SmolVLACrossConfig as SmolVLACrossConfig
+from .smolvla_dino.configuration_smolvla_dino import SmolVLADinoConfig as SmolVLADinoConfig
+from .smolvla_hist.configuration_smolvla_hist import SmolVLAHistConfig as SmolVLAHistConfig
 from .tdmpc.configuration_tdmpc import TDMPCConfig as TDMPCConfig
 from .vqbet.configuration_vqbet import VQBeTConfig as VQBeTConfig

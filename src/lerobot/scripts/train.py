@@ -108,6 +108,8 @@ def update_policy(
 @parser.wrap()
 def train(cfg: TrainPipelineConfig):
     cfg.validate()
+    cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    init_logging(log_file=cfg.output_dir / "train.log", file_level="INFO")
     logging.info(pformat(cfg.to_dict()))
 
     if cfg.wandb.enable and cfg.wandb.project:

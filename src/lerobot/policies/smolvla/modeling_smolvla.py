@@ -52,6 +52,7 @@ policy = SmolVLAPolicy.from_pretrained("lerobot/smolvla_base")
 
 """
 
+import logging
 import math
 import os
 import re
@@ -374,8 +375,52 @@ class SmolVLAPolicy(PreTrainedPolicy):
             checkpoint_keys_mapping="model._orig_mod.//model.",
         )
 
-    def get_optim_params(self) -> dict:
-        return self.parameters()
+    def get_optim_params(self) -> list[dict]:
+        """AdamW param groups with per-module learning rates.
+
+        Groups (only parameters with requires_grad=True):
+        - connector: vlm connector, lr = optimizer_lr_connector
+        - text_model: vlm text tower, lr = optimizer_lr_text_model
+        - action expert: lm_expert, lr = optimizer_lr
+        - projection: state/action/time projections, lr = optimizer_lr_projection
+
+        text_model and connector are frozen while train_expert_only=True, so those
+        groups are omitted until that flag is False.
+        """
+        connector_params = []
+        text_model_params = []
+        action_expert_params = []
+        projection_params = []
+
+        for name, param in self.named_parameters():
+            if not param.requires_grad:
+                continue
+            if ".connector." in name:
+                connector_params.append(param)
+            elif ".text_model." in name:
+                text_model_params.append(param)
+            elif ".lm_expert." in name:
+                action_expert_params.append(param)
+            else:
+                projection_params.append(param)
+
+        groups = [
+            ("connector", connector_params, self.config.optimizer_lr_connector),
+            ("text_model", text_model_params, self.config.optimizer_lr_text_model),
+            ("action_expert", action_expert_params, self.config.optimizer_lr),
+            ("projection", projection_params, self.config.optimizer_lr_projection),
+        ]
+        param_groups = []
+        for group_name, params, lr in groups:
+            if not params:
+                logging.info(f"[get_optim_params] skip empty group '{group_name}'")
+                continue
+            logging.info(f"[get_optim_params] {group_name}: {len(params)} tensors, lr={lr}")
+            param_groups.append({"params": params, "lr": lr})
+
+        if not param_groups:
+            raise RuntimeError("SmolVLA optimizer received no trainable parameters.")
+        return param_groups
 
     def _get_action_chunk(self, batch: dict[str, Tensor], noise: Tensor | None = None) -> Tensor:
         # TODO: Check if this for loop is needed.
@@ -455,8 +500,8 @@ class SmolVLAPolicy(PreTrainedPolicy):
         images, img_masks = self.prepare_images(batch)
         state = self.prepare_state(batch)
         lang_tokens, lang_masks = self.prepare_language(batch)
-        actions = self.prepare_action(batch)
-        actions_is_pad = batch.get("actions_id_pad")
+        actions = self.prepare_action(batch) #（8，50，32）
+        actions_is_pad = batch.get("action_is_pad")
         loss_dict = {}
         losses = self.model.forward(images, img_masks, lang_tokens, lang_masks, state, actions, noise, time)
         loss_dict["losses_after_forward"] = losses.clone()
@@ -717,8 +762,8 @@ class VLAFlowMatching(nn.Module):
                 embs.append(image_start_token)
                 pad_masks.append(image_start_mask)
 
-            img_emb = self.vlm_with_expert.embed_image(img)
-            img_emb = img_emb
+            img_emb = self.vlm_with_expert.embed_image(img) # Vision transformer -> connector
+            img_emb = img_emb # torch.Size([8, 64, 960])
 
             # Normalize image embeddings
             img_emb_dim = img_emb.shape[-1]
@@ -742,7 +787,7 @@ class VLAFlowMatching(nn.Module):
                 image_end_mask = torch.ones_like(
                     image_end_token[:, :, 0], dtype=torch.bool, device=image_end_token.device
                 )
-                embs.append(image_end_token)
+                embs.append(image_end_token)  # torch.Size([8, 64, 960]) * 2
                 pad_masks.append(image_end_mask)
                 att_masks += [0] * (image_end_mask.shape[1])
         lang_emb = self.vlm_with_expert.embed_language_tokens(lang_tokens)
@@ -750,15 +795,15 @@ class VLAFlowMatching(nn.Module):
         lang_emb_dim = lang_emb.shape[-1]
         lang_emb = lang_emb * math.sqrt(lang_emb_dim)
 
-        embs.append(lang_emb)
-        pad_masks.append(lang_masks)
+        embs.append(lang_emb) # torch.Size([8, 22, 960])
+        pad_masks.append(lang_masks) # torch.Size([8, 64]) torch.Size([8, 64]) torch.Size([8, 22]) 
 
         num_lang_embs = lang_emb.shape[1]
         att_masks += [0] * num_lang_embs
 
-        state_emb = self.state_proj(state)
+        state_emb = self.state_proj(state) # torch.Size([8, 32]) -> torch.Size([8, 960])
         state_emb = state_emb[:, None, :] if state_emb.ndim == 2 else state_emb
-        embs.append(state_emb)
+        embs.append(state_emb) # torch.Size([8, 1, 960])
         bsize = state_emb.shape[0]
         device = state_emb.device
 
@@ -791,7 +836,7 @@ class VLAFlowMatching(nn.Module):
 
         # Fuse timestep + action information using an MLP
         action_emb = self.action_in_proj(noisy_actions)
-        device = action_emb.device
+        device = action_emb.device # torch.Size([8, 50, 720])
         bsize = action_emb.shape[0]
         dtype = action_emb.dtype
         # Embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
@@ -819,7 +864,10 @@ class VLAFlowMatching(nn.Module):
         pad_masks.append(action_time_mask)
 
         # Set attention masks so that image, language and state inputs do not attend to action tokens
-        att_masks += [1] * self.config.chunk_size
+        # Original causal mask within action chunk:
+        # att_masks += [1] * self.config.chunk_size
+        # Bidirectional full attention within action chunk (prefix still cannot attend to suffix):
+        att_masks += [1] + [0] * (self.config.chunk_size - 1)
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
         att_masks = torch.tensor(att_masks, dtype=embs.dtype, device=embs.device)
@@ -837,17 +885,17 @@ class VLAFlowMatching(nn.Module):
             time = self.sample_time(actions.shape[0], actions.device)
 
         time_expanded = time[:, None, None]
-        x_t = time_expanded * noise + (1 - time_expanded) * actions
+        x_t = time_expanded * noise + (1 - time_expanded) * actions #torch.Size([8, 50, 32])
         u_t = noise - actions
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix( # images->vit others embedding / torch.Size([8, 151, 960])
             images, img_masks, lang_tokens, lang_masks, state=state
         )
-        suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(x_t, time)
+        suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(x_t, time) #torch.Size([8, 50, 32])、torch.Size([8])->torch.Size([8, 50, 720])
 
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
         att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
 
-        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+        att_2d_masks = make_att_2d_masks(pad_masks, att_masks) #torch.Size([8, 201, 201])
         position_ids = torch.cumsum(pad_masks, dim=1) - 1
         (_, suffix_out), _ = self.vlm_with_expert.forward(
             attention_mask=att_2d_masks,

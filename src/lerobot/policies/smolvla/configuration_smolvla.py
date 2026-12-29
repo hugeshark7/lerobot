@@ -28,7 +28,7 @@ class SmolVLAConfig(PreTrainedConfig):
     # Input / output structure.
     n_obs_steps: int = 1
     chunk_size: int = 50
-    n_action_steps: int = 50
+    n_action_steps: int = 10
 
     normalization_mapping: dict[str, NormalizationMode] = field(
         default_factory=lambda: {
@@ -71,15 +71,22 @@ class SmolVLAConfig(PreTrainedConfig):
     train_expert_only: bool = True
     train_state_proj: bool = True
 
-    # Training presets
+    # Training presets.
+    # optimizer_lr is the action-expert learning rate. The other groups are
+    # applied in SmolVLAPolicy.get_optim_params. They only take effect for
+    # parameters that require grad (set train_expert_only=False to train
+    # text_model and connector; vision stays frozen via freeze_vision_encoder).
     optimizer_lr: float = 1e-4
+    optimizer_lr_connector: float = 1e-5
+    optimizer_lr_text_model: float = 1e-6
+    optimizer_lr_projection: float = 1e-4
     optimizer_betas: tuple[float, float] = (0.9, 0.95)
     optimizer_eps: float = 1e-8
     optimizer_weight_decay: float = 1e-10
     optimizer_grad_clip_norm: float = 10
 
     scheduler_warmup_steps: int = 1_000
-    scheduler_decay_steps: int = 30_000
+    scheduler_decay_steps: int = 200_000
     scheduler_decay_lr: float = 2.5e-6
 
     vlm_model_name: str = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"  # Select the VLM backbone.
@@ -87,7 +94,8 @@ class SmolVLAConfig(PreTrainedConfig):
 
     add_image_special_tokens: bool = False  # Whether to use special image tokens around image features.
 
-    attention_mode: str = "cross_attn"
+    # attention_mode: str = "cross_attn"
+    attention_mode: str = "self_attn"
 
     prefix_length: int = -1
 
@@ -95,7 +103,8 @@ class SmolVLAConfig(PreTrainedConfig):
 
     num_expert_layers: int = -1  # Less or equal to 0 is the default where the action expert has the same number of layers of VLM. Otherwise the expert have less layers.
     num_vlm_layers: int = 16  # Number of layers used in the VLM (first num_vlm_layers layers)
-    self_attn_every_n_layers: int = 2  # Interleave SA layers each self_attn_every_n_layers
+    # self_attn_every_n_layers: int = 2  # Interleave SA layers each self_attn_every_n_layers
+    self_attn_every_n_layers: int = -1  # Full-layer joint attention (no cross_attn interleaving)
     expert_width_multiplier: float = 0.75  # The action expert hidden size (wrt to the VLM)
 
     min_period: float = 4e-3  # sensitivity range for the timestep used in sine-cosine positional encoding

@@ -23,6 +23,7 @@ from transformers import (
     AutoProcessor,
     SmolVLMForConditionalGeneration,
 )
+from transformers.models.gemma.modeling_gemma import GemmaRMSNorm
 
 
 def apply_rope(x, positions, max_wavelength=10_000):
@@ -74,7 +75,7 @@ class SmolVLMWithExpertModel(nn.Module):
         super().__init__()
         if load_vlm_weights:
             print(f"Loading  {model_id} weights ...")
-            self.vlm = AutoModelForImageTextToText.from_pretrained(
+            self.vlm = AutoModelForImageTextToText.from_pretrained( # vit + Llama model
                 model_id,
                 device_map="auto",
                 torch_dtype="bfloat16",
@@ -96,6 +97,8 @@ class SmolVLMWithExpertModel(nn.Module):
         lm_expert_config.hidden_size = int(hidden_size * expert_width_multiplier)  # hidden_size // 2
         lm_expert_config.intermediate_size = get_intermediate_size(int(hidden_size * expert_width_multiplier))
         lm_expert_config.num_hidden_layers = self.num_vlm_layers
+        # Keep action expert in float32 to avoid bf16 rounding-to-zero under small LRs (no fp32 master weights)
+        lm_expert_config.torch_dtype = torch.float32
         if num_expert_layers > 0:
             assert len(self.get_vlm_model().text_model.layers) % num_expert_layers == 0, (
                 f"Number of layers in the VLM {len(self.get_vlm_model().text_model.layers)} are not multiple of num_expert_layers {num_expert_layers}"
@@ -103,20 +106,34 @@ class SmolVLMWithExpertModel(nn.Module):
             lm_expert_config.num_hidden_layers = num_expert_layers
         self.lm_expert = AutoModel.from_config(lm_expert_config)
 
+        # Replace standard RMSNorm (LlamaRMSNorm) in action expert with GemmaRMSNorm.
+        # Difference: GemmaRMSNorm initializes `weight` to 0 and computes `norm(x.float()) * (1.0 + weight.float())`,
+        # which keeps scaling centered around 1.0 under weight decay and improves fp32 numerical stability.
+        # Maintenance note:
+        # - Only replaces action expert norms (`input_layernorm`, `post_attention_layernorm`, and final `norm`);
+        #   VLM text_model keeps its pretrained RMSNorm unchanged.
+        # - State dict keys (`*.weight`) remain identical, but checkpoints trained with standard RMSNorm
+        #   are NOT directly compatible unless expert norm weights are shifted by `-1.0` (`w_gemma = w_rms - 1.0`).
+        expert_rms_eps = lm_expert_config.rms_norm_eps
+        for layer in self.lm_expert.layers:
+            layer.input_layernorm = GemmaRMSNorm(lm_expert_config.hidden_size, eps=expert_rms_eps)
+            layer.post_attention_layernorm = GemmaRMSNorm(lm_expert_config.hidden_size, eps=expert_rms_eps)
+        self.lm_expert.norm = GemmaRMSNorm(lm_expert_config.hidden_size, eps=expert_rms_eps)
+
         self.num_expert_layers = len(self.lm_expert.layers)
         self.self_attn_every_n_layers = self_attn_every_n_layers
         if "cross" in attention_mode:
-            # Reshape qkv projections to have the same input dimension as the vlm
+            # Reshape k_proj/v_proj on cross-attention layers to project VLM hidden states directly
             for layer_idx in range(len(self.lm_expert.layers)):
                 if self.self_attn_every_n_layers > 0 and layer_idx % self.self_attn_every_n_layers == 0:
                     continue
                 self.lm_expert.layers[layer_idx].self_attn.k_proj = nn.Linear(
-                    config.text_config.num_key_value_heads * config.text_config.head_dim,
+                    config.text_config.hidden_size,
                     lm_expert_config.num_key_value_heads * lm_expert_config.head_dim,
                     bias=lm_expert_config.attention_bias,
                 )
                 self.lm_expert.layers[layer_idx].self_attn.v_proj = nn.Linear(
-                    config.text_config.num_key_value_heads * config.text_config.head_dim,
+                    config.text_config.hidden_size,
                     lm_expert_config.num_key_value_heads * lm_expert_config.head_dim,
                     bias=lm_expert_config.attention_bias,
                 )
@@ -131,6 +148,12 @@ class SmolVLMWithExpertModel(nn.Module):
         self.attention_mode = attention_mode
         self.expert_hidden_size = lm_expert_config.hidden_size
         self.set_requires_grad()
+        # Ensure trainable modules are kept in float32 so small LRs (e.g. 1e-6 / 2.5e-6)
+        # do not underflow below bfloat16 ULP during AdamW updates.
+        self.lm_expert.to(dtype=torch.float32)
+        if not self.train_expert_only:
+            self.get_vlm_model().connector.to(dtype=torch.float32)
+            self.get_vlm_model().text_model.to(dtype=torch.float32)
 
     def get_vlm_model(self):
         return self.vlm.model
@@ -178,17 +201,20 @@ class SmolVLMWithExpertModel(nn.Module):
 
     def embed_image(self, image: torch.Tensor):
         patch_attention_mask = None
-        # Get sequence from the vision encoder
-        image_hidden_states = (
-            self.get_vlm_model()
-            .vision_model(
-                pixel_values=image.to(dtype=self.get_vlm_model().vision_model.dtype),
-                patch_attention_mask=patch_attention_mask,
+        # Get sequence from the vision encoder (keep native dtype even if outer AMP autocast is enabled)
+        vision_model = self.get_vlm_model().vision_model
+        with torch.amp.autocast(device_type=image.device.type, enabled=False):
+            image_hidden_states = (
+                vision_model(
+                    pixel_values=image.to(dtype=vision_model.dtype),  # Vision transformer
+                    patch_attention_mask=patch_attention_mask,
+                )
+                .last_hidden_state
             )
-            .last_hidden_state
-        )
         # Modality projection & resampling
-        image_hidden_states = self.get_vlm_model().connector(image_hidden_states)
+        connector = self.get_vlm_model().connector
+        connector_dtype = next(connector.parameters()).dtype
+        image_hidden_states = connector(image_hidden_states.to(dtype=connector_dtype))  # 按照4*4的矩阵dim重排变成 768*16 ——> 960 投影
         return image_hidden_states
 
     def embed_language_tokens(self, tokens: torch.Tensor):
@@ -210,11 +236,14 @@ class SmolVLMWithExpertModel(nn.Module):
         query_states = []
         key_states = []
         value_states = []
+        vlm_hidden_states = None
         for i, hidden_states in enumerate(inputs_embeds):
             layer = model_layers[i][layer_idx]
             if hidden_states is None or layer is None:
                 continue
             hidden_states = layer.input_layernorm(hidden_states)
+            if i == 0:
+                vlm_hidden_states = hidden_states
 
             input_shape = hidden_states.shape[:-1]
             hidden_shape = (*input_shape, -1, layer.self_attn.head_dim)
@@ -256,6 +285,15 @@ class SmolVLMWithExpertModel(nn.Module):
                     "key_states": key_states,
                     "value_states": value_states,
                 }
+                if (
+                    vlm_hidden_states is not None
+                    and "cross" in self.attention_mode
+                    and not (
+                        self.self_attn_every_n_layers > 0 and layer_idx % self.self_attn_every_n_layers == 0
+                    )
+                ):
+                    past_key_values[layer_idx]["vlm_hidden_states"] = vlm_hidden_states
+                    past_key_values[layer_idx]["vlm_position_ids"] = position_ids_
             else:
                 # TODO here, some optimization can be done - similar to a `StaticCache` we can declare the `max_len` before.
                 # so we create an empty cache, with just one cuda malloc, and if (in autoregressive case) we reach
@@ -299,12 +337,12 @@ class SmolVLMWithExpertModel(nn.Module):
 
             layer = model_layers[0][layer_idx]
 
-            hidden_states = layer.input_layernorm(inputs_embeds[0])
+            vlm_hidden_states = layer.input_layernorm(inputs_embeds[0])
 
-            input_shape = hidden_states.shape[:-1]
+            input_shape = vlm_hidden_states.shape[:-1]
             hidden_shape = (*input_shape, -1, layer.self_attn.head_dim)
 
-            hidden_states = hidden_states.to(dtype=layer.self_attn.q_proj.weight.dtype)
+            hidden_states = vlm_hidden_states.to(dtype=layer.self_attn.q_proj.weight.dtype)  # torch.Size([8, 151, 960])
             query_state = layer.self_attn.q_proj(hidden_states).view(hidden_shape)
             key_state = layer.self_attn.k_proj(hidden_states).view(hidden_shape)
             value_states = layer.self_attn.v_proj(hidden_states).view(hidden_shape)
@@ -328,19 +366,21 @@ class SmolVLMWithExpertModel(nn.Module):
                 past_key_values[layer_idx] = {
                     "key_states": key_states,
                     "value_states": value_states,
+                    "vlm_hidden_states": vlm_hidden_states,
+                    "vlm_position_ids": position_id,
                 }
             else:
                 # TODO here, some optimization can be done - similar to a `StaticCache` we can declare the `max_len` before.
                 # so we create an empty cache, with just one cuda malloc, and if (in autoregressive case) we reach
                 # the max len, then we (for instance) double the cache size. This implementation already exists
                 # in `transformers`. (molbap)
-                key_states = past_key_values[layer_idx]["key_states"]
-                value_states = past_key_values[layer_idx]["value_states"]
+                vlm_hidden_states = past_key_values[layer_idx]["vlm_hidden_states"]
+                position_id = past_key_values[layer_idx]["vlm_position_ids"]
 
         # Expert
         expert_layer = model_layers[1][layer_idx]
         if expert_layer is not None:
-            expert_hidden_states = expert_layer.input_layernorm(inputs_embeds[1])
+            expert_hidden_states = expert_layer.input_layernorm(inputs_embeds[1]) #torch.Size([8, 50, 720])
 
             expert_input_shape = expert_hidden_states.shape[:-1]
             expert_hidden_shape = (*expert_input_shape, -1, expert_layer.self_attn.head_dim)
@@ -348,18 +388,15 @@ class SmolVLMWithExpertModel(nn.Module):
             expert_hidden_states = expert_hidden_states.to(dtype=expert_layer.self_attn.q_proj.weight.dtype)
             expert_query_state = expert_layer.self_attn.q_proj(expert_hidden_states).view(expert_hidden_shape)
 
-            _key_states = key_states.to(dtype=expert_layer.self_attn.k_proj.weight.dtype).view(
-                *key_states.shape[:2], -1
+            vlm_key_input = vlm_hidden_states.to(dtype=expert_layer.self_attn.k_proj.weight.dtype)
+            expert_key_state = expert_layer.self_attn.k_proj(vlm_key_input).view(
+                *vlm_key_input.shape[:-1], -1, expert_layer.self_attn.head_dim
             )
-            expert_key_states = expert_layer.self_attn.k_proj(_key_states).view(
-                *_key_states.shape[:-1], -1, expert_layer.self_attn.head_dim
-            )  # k_proj should have same dim as kv
+            expert_key_states = apply_rope(expert_key_state, position_id)
 
-            _value_states = value_states.to(dtype=expert_layer.self_attn.v_proj.weight.dtype).view(
-                *value_states.shape[:2], -1
-            )
-            expert_value_states = expert_layer.self_attn.v_proj(_value_states).view(
-                *_value_states.shape[:-1], -1, expert_layer.self_attn.head_dim
+            vlm_value_input = vlm_hidden_states.to(dtype=expert_layer.self_attn.v_proj.weight.dtype)
+            expert_value_states = expert_layer.self_attn.v_proj(vlm_value_input).view(
+                *vlm_value_input.shape[:-1], -1, expert_layer.self_attn.head_dim
             )
 
             expert_position_id = (
@@ -423,36 +460,49 @@ class SmolVLMWithExpertModel(nn.Module):
         num_layers = self.num_vlm_layers
         head_dim = self.vlm.config.text_config.head_dim
         for layer_idx in range(num_layers):
-            if (
-                fill_kv_cache
-                or "cross" not in self.attention_mode
-                or (self.self_attn_every_n_layers > 0 and layer_idx % self.self_attn_every_n_layers == 0)
-            ):
-                att_outputs, past_key_values = self.forward_attn_layer(
-                    model_layers,
-                    inputs_embeds,
-                    layer_idx,
-                    position_ids,
-                    attention_mask,
-                    batch_size,
-                    head_dim,
-                    use_cache=use_cache,
-                    fill_kv_cache=fill_kv_cache,
-                    past_key_values=past_key_values,
-                )
-            else:
-                att_outputs, past_key_values = self.forward_cross_attn_layer(
-                    model_layers,
-                    inputs_embeds,
-                    layer_idx,
-                    position_ids,
-                    attention_mask,
-                    batch_size,
-                    head_dim,
-                    use_cache=use_cache,
-                    fill_kv_cache=fill_kv_cache,
-                    past_key_values=past_key_values,
-                )
+            # Full-layer joint attention (all layers use forward_attn_layer)
+            att_outputs, past_key_values = self.forward_attn_layer(
+                model_layers,
+                inputs_embeds,
+                layer_idx,
+                position_ids,
+                attention_mask,
+                batch_size,
+                head_dim,
+                use_cache=use_cache,
+                fill_kv_cache=fill_kv_cache,
+                past_key_values=past_key_values,
+            )
+            # if (
+            #     fill_kv_cache
+            #     or "cross" not in self.attention_mode
+            #     or (self.self_attn_every_n_layers > 0 and layer_idx % self.self_attn_every_n_layers == 0)
+            # ):
+            #     att_outputs, past_key_values = self.forward_attn_layer( # self-attention img state to action
+            #         model_layers,
+            #         inputs_embeds,
+            #         layer_idx,
+            #         position_ids,
+            #         attention_mask,
+            #         batch_size,
+            #         head_dim,
+            #         use_cache=use_cache,
+            #         fill_kv_cache=fill_kv_cache,
+            #         past_key_values=past_key_values,
+            #     )
+            # else:
+            #     att_outputs, past_key_values = self.forward_cross_attn_layer( # cross-attention
+            #         model_layers,
+            #         inputs_embeds,
+            #         layer_idx,
+            #         position_ids,
+            #         attention_mask,
+            #         batch_size,
+            #         head_dim,
+            #         use_cache=use_cache,
+            #         fill_kv_cache=fill_kv_cache,
+            #         past_key_values=past_key_values,
+            #     )
             outputs_embeds = []
             start = 0
             for i, hidden_states in enumerate(inputs_embeds):
@@ -469,7 +519,7 @@ class SmolVLMWithExpertModel(nn.Module):
                     if att_output.dtype != layer.self_attn.o_proj.weight.dtype:
                         att_output = att_output.to(layer.self_attn.o_proj.weight.dtype)
                     att_out = att_output[:, start:end]
-                    out_emb = layer.self_attn.o_proj(att_out)
+                    out_emb = layer.self_attn.o_proj(att_out) # torch.Size([8, 151, 960])
 
                     out_emb += hidden_states
                     after_first_residual = out_emb.clone()
@@ -485,7 +535,7 @@ class SmolVLMWithExpertModel(nn.Module):
                 else:
                     outputs_embeds.append(None)
 
-            inputs_embeds = outputs_embeds
+            inputs_embeds = outputs_embeds   # self-attention and mlp
 
         # final norm
         outputs_embeds = []
